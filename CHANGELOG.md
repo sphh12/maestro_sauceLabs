@@ -110,6 +110,10 @@
 ### 검증
 - 로컬: 12-14 Android(7/7) · iOS(1/1) XML 과 11-23 실패 런 XML(6건 실패, `DeviceServerDiedException`)로 요약 표 확인. actionlint · YAML 파싱 통과.
 - 로컬(Allure 3): 워크플로 YAML 의 생성 단계를 그대로 꺼내 11-23 실패 XML(실패 6) · 12-14 iOS XML(통과 1)로 실행, 리포트를 file:// 로 열어 플로우 목록 확인.
+- CI(작업 브랜치 `maestro_saucelabs`): Android 런 49495033970 ✅ 7/7. iOS 런 49495061388 은 `checkout_ios` 의 `AddToCart is visible` 검증 실패 —
+  실패 화면에는 버튼이 보여 요소 조회 지연으로 보이는 일시 실패다(이번 변경은 테스트 단계 뒤에만 단계를 더했다). 실패한 날에도 Allure 3 리포트와
+  요약(실패 1건)이 정상으로 만들어졌다.
+  같은 실행을 다시 돌리니(2번째 시도) `checkout_ios` 통과(1분 20초), 요약 '통과 1' — 일시 실패로 확인.
 
 ## 2026-11-10
 
