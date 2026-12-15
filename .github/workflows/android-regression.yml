@@ -86,6 +86,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: "에뮬레이터 부팅 후 회귀 실행"
+        id: test
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -126,13 +127,44 @@ jobs:
             # 게다가 config 의 continueOnFailure 가 false 라 거기서 전체 실행이 멈춘다.
             maestro test --exclude-tags ios --format JUNIT --output report.xml --debug-output artifacts --flatten-debug-output .maestro
 
+      # Allure 3(Awesome) 리포트를 index.html 한 파일로 만든다 — JUnit XML 을 그대로 읽어 플로우별 결과·실패 사유를 보여 준다.
+      #   내려받아 더블클릭(file://)으로 바로 열린다(설정: .github/allure/allurerc.mjs). 버전은 고정한다.
+      #   Allure 3 는 결과 '폴더'만 받으므로 XML 을 allure-results 로 복사해 넘긴다. Node 22.18 이상이 필요하다.
+      #   스크린샷은 JUnit 에 없어서 리포트에는 들어가지 않는다 — 함께 올리는 debug 폴더에서 본다.
+      - uses: actions/setup-node@v7
+        if: ${{ !cancelled() && hashFiles('report.xml') != '' }}
+        with:
+          node-version: "22"
+
+      - name: "Allure HTML 리포트 생성 (Allure 3)"
+        if: ${{ !cancelled() && hashFiles('report.xml') != '' }}
+        run: |
+          mkdir -p allure-results && cp report.xml allure-results/
+          npx --yes allure@3.34.1 generate allure-results -c .github/allure/allurerc.mjs -o allure-report --report-name "[Android] Maestro - My Demo App" --clean
+
       - name: "리포트 업로드 (성공 실패 무관)"
+        id: upload
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: "maestro-report"
           path: |
             report.xml
+            allure-report/
             artifacts/
           retention-days: 30
           if-no-files-found: warn
+
+      # 실행 화면(Summary)에 플로우별 결과 표를 남긴다 — zip 을 받지 않아도 통과·실패 수와 실패 사유가 보인다.
+      # 표는 JUnit XML 에서 만든다(Maestro --format 은 한 번에 하나만 고를 수 있어 XML 을 유지하고, 화면 리포트는 위 Allure 3 가 만든다).
+      # XML 이 없으면(테스트 전 단계 실패) '결과 파일이 없어요'로 표시한다. 요약 실패는 잡 결과를 바꾸지 않는다.
+      - name: "결과 요약 (Job Summary)"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: >-
+          python3 .github/scripts/report_summary.py
+          --title "[Android] Maestro - My Demo App"
+          --junit report.xml
+          --artifact "maestro-report" --open "$([ -f allure-report/index.html ] && echo allure-report/index.html || echo report.xml)"
+          --artifact-url "${{ steps.upload.outputs.artifact-url }}"
+          --step-outcome "${{ steps.test.outcome }}"

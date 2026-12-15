@@ -95,6 +95,22 @@
       순서: ① CI race 해결 → ② 담기→장바구니 subflow 추출(Rule of Three 3번째) → ③ 템플릿 승격.
       ②를 건너뛰면 승격 후 템플릿·예시 양쪽을 고쳐야 한다.
 
+## 2026-12-15
+
+### Added
+- **화면 리포트(Allure 3 Awesome) 추가** — Android · iOS 워크플로가 JUnit XML 을 그대로 읽어 `allure-report/index.html` 한 파일 리포트를 만들고
+  아티팩트에 함께 올린다. 내려받아 더블클릭(file://)으로 열린다. 플로우별 결과 · 실패 사유가 화면으로 보인다
+  (설정 `.github/allure/allurerc.mjs`, `npx --yes allure@3.34.1`, Node 22 추가). 스크린샷은 JUnit 에 없어 리포트에 들어가지 않는다 —
+  함께 올리는 debug 폴더(`artifacts/` · `artifacts-ios/`)에서 본다. appium_saucelabs 와 같은 리포트 형식이다.
+- **CI 결과 요약(Job Summary)** — Android · iOS 워크플로 모두 실행 화면 Summary 탭에 플로우별 통과 · 실패 수와 실패 사유를 표로 남긴다.
+  그동안 결과는 아티팩트의 JUnit XML(`report.xml` · `report-ios.xml`)뿐이라 zip 을 받아 XML 을 읽어야 했다.
+  JUnit 은 그대로 둔다 — `--format` 은 한 번에 하나만 고를 수 있어(Maestro 2.12.1 은 `HTML` · `HTML-DETAILED` 도 지원)
+  HTML 로 바꾸면 XML 이 사라진다. XML 이 없으면(테스트 전 단계 실패) '결과 파일이 없어요'로 표시한다. 같은 스크립트(`.github/scripts/report_summary.py`)를 playwright-saucedemo · cypress-saucedemo · appium_saucelabs · maestro_sauceLabs 4곳에 똑같이 두었다 — 고치면 함께 고친다. 테스트 단계가 실패로 끝났는데 결과에 실패가 없으면(기기 연결이 끊겨 중간 종료 등) '중간에 멈췄어요' 경고를 띄우고, 업로드된 파일이 없으면 열라는 안내를 뺀다.
+
+### 검증
+- 로컬: 12-14 Android(7/7) · iOS(1/1) XML 과 11-23 실패 런 XML(6건 실패, `DeviceServerDiedException`)로 요약 표 확인. actionlint · YAML 파싱 통과.
+- 로컬(Allure 3): 워크플로 YAML 의 생성 단계를 그대로 꺼내 11-23 실패 XML(실패 6) · 12-14 iOS XML(통과 1)로 실행, 리포트를 file:// 로 열어 플로우 목록 확인.
+
 ## 2026-11-10
 
 ### Fixed

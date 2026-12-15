@@ -31,3 +31,7 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+
+# CI 에서 만드는 Allure 3 리포트(로컬에 생겨도 커밋하지 않는다)
+allure-results/
+allure-report/
