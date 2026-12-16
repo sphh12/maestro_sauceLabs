@@ -95,6 +95,14 @@
       순서: ① CI race 해결 → ② 담기→장바구니 subflow 추출(Rule of Three 3번째) → ③ 템플릿 승격.
       ②를 건너뛰면 승격 후 템플릿·예시 양쪽을 고쳐야 한다.
 
+## 2026-12-16
+
+### Added
+- **Teams 버튼으로 회귀 테스트 실행** — Teams 채팅방 카드의 버튼(Power Automate)이 보내는 `repository_dispatch` 이벤트를 받아 정기 실행과 같은 테스트를 돌린다. 런 제목은 `[Teams] Regression Test`.
+  Android 는 `teams-regression-android`, iOS 는 `teams-regression-ios` 로 이벤트 이름을 갈라 버튼마다 한 워크플로만 돈다.
+  Teams 실행은 별도 동시 실행 그룹(`-teams`)에서 돌아 정기·push 실행과 서로 취소하지 않는다.
+  Teams 실행끼리는 대기를 1개만 둬서, 진행 중에 요청이 더 오면 가장 최근 요청만 남는다.
+
 ## 2026-12-15
 
 ### Added
