@@ -33,11 +33,11 @@ concurrency:
   # push(ref_name="maestro_saucelabs")와 PR(head_ref="maestro_saucelabs")이 같은 그룹에 묶이도록
   # ref 대신 ref_name 을 쓴다. github.ref 를 쓰면 형식이 달라(refs/heads/... vs refs/pull/N/merge)
   # 같은 커밋에 대해 에뮬레이터 잡이 2개 뜨고도 중복 제거가 되지 않는다.
-  group: "${{ github.workflow }}-${{ github.head_ref || github.ref_name }}${{ github.event_name == 'repository_dispatch' && '-teams' || '' }}"
+  group: "${{ github.workflow }}-${{ github.head_ref || github.ref_name }}${{ github.event_name == 'repository_dispatch' && format('-teams-{0}', github.run_id) || '' }}"
   # 야간 런은 취소 대상에서 제외한다. main 에 push 가 들어오면 진행 중인 스케줄 런이 취소되고,
   # 아래 업로드 스텝의 if 조건(!cancelled())에 걸려 리포트조차 남지 않는다.
-  # Teams 실행(repository_dispatch)은 별도 그룹(-teams)에서 돌아 정기·push 실행과 서로 취소하지 않는다.
-  #   Teams 실행끼리는 대기를 1개만 둔다 — 진행 중에 요청이 더 오면 앞선 대기 요청은 취소되고 가장 최근 것만 남는다.
+  # Teams 실행(repository_dispatch)은 실행마다 다른 그룹(-teams-<run_id>)에서 돌아 정기·push 실행과 서로 취소하지 않는다.
+  #   Teams 실행끼리는 대기하지 않는다 — 앞선 Teams 실행이 돌고 있으면 busy 잡이 이번 요청을 건너뛰고 「이미 실행 중」 카드를 보낸다.
   cancel-in-progress: ${{ github.event_name != 'schedule' && github.event_name != 'repository_dispatch' }}
 
 env:
@@ -50,12 +50,70 @@ env:
   APK_PATH: "apps/android/mda-2.2.0-25.apk"
 
 jobs:
+  # 같은 테스트에 Teams 요청이 이미 돌고 있으면 이번 요청은 건너뛰고 「이미 실행 중」 카드를 보낸다(설계 14절).
+  # 확인이 실패해도 테스트는 막지 않는다 — 테스트 잡은 skip=true 일 때만 건너뛴다.
+  busy:
+    if: ${{ github.event_name == 'repository_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true   # busy 가 실패해도 실행 결론을 빨갛게 만들지 않는다
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.busy.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: 같은 테스트 실행 중인지 확인 (Teams)
+        id: busy
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TEAMS_RESULT_WEBHOOK_URL: ${{ secrets.TEAMS_RESULT_WEBHOOK_URL }}
+        run: |
+          if [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then
+            # 알림을 끈 상태(시크릿 없음)면 건너뛰지 않는다 — 요청이 말없이 사라지지 않게
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Teams 중복 확인: 시크릿 없음 — 확인하지 않고 테스트를 돌린다"
+            exit 0
+          fi
+          python3 .github/scripts/teams_card.py busy \
+            --name "Maestro Android" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --api "${{ github.api_url }}" \
+            --out teams-busy.json
+          # 「이미 실행 중」 카드를 2xx 로 보냈을 때만 건너뛴다 — 보내지 못하면 요청이 말없이 사라지지 않게 테스트를 돌린다
+          skip=false
+          if [ ! -f teams-busy.json ]; then
+            echo "Teams 중복 확인: 앞선 실행 없음 — 테스트를 돌린다"
+          else
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-max-time 60 --retry-all-errors \
+              -H 'Content-Type: application/json' --data-binary @teams-busy.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
+            case "$code" in
+              2??) skip=true
+                   echo "Teams 중복 확인: 이미 실행 중 카드 응답 ${code} — 이번 요청은 건너뛴다" ;;
+              *)   echo "Teams 중복 확인: 이미 실행 중 카드를 보내지 못함(응답 ${code}) — 테스트를 돌린다" ;;
+            esac
+          fi
+          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+
   android:
     name: "Android 에뮬레이터 회귀"
+    # Teams 중복 요청이면 건너뛴다(설계 14절). busy 가 건너뛰어지거나(Teams 요청이 아님) 실패해도 테스트는 돈다.
+    needs: busy
+    if: ${{ !cancelled() && needs.busy.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
+      # 걸린 시간(결과 카드 제목 끝)을 재려고 잡 시작 시각을 남긴다
+      - name: 시작 시각 기록 (Teams 결과 카드용)
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
 
       # Maestro 는 JVM 기반이라 JDK 가 없으면 CLI 자체가 뜨지 않는다.
@@ -173,3 +231,55 @@ jobs:
           --artifact "maestro-report" --open "$([ -f allure-report/index.html ] && echo allure-report/index.html || echo report.xml)"
           --artifact-url "${{ steps.upload.outputs.artifact-url }}"
           --step-outcome "${{ steps.test.outcome }}"
+
+      # 결과 카드 정보 줄의 버전·환경 칸 값을 모은다. 못 읽은 칸은 비워 두고(카드에서 생략), 실패해도 잡 결과는 그대로.
+      # 취소된 잡에서도 「중단됨」 카드를 보내려고 always() — Teams 요청·정기 실행에서만 돈다.
+      - name: 환경 값 모으기 (Teams 결과 카드용)
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') }}
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        run: |
+          # 앱 이름·버전은 APK 에서 읽는다(aapt). 이름을 못 읽으면 칸을 비운다(버전만 쓰지 않는다)
+          # 기기 칸은 에뮬레이터 설정(profile: pixel_6, api-level: 34)과 짝 — 검사가 지킨다
+          aapt=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt -type f 2>/dev/null | sort -V | tail -1)
+          badging=$("$aapt" dump badging "$APK_PATH" 2>/dev/null || true)
+          label=$(printf '%s\n' "$badging" | sed -n "s/^application-label:'\(.*\)'$/\1/p" | head -1)
+          ver=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+          [ -n "$ver" ] || ver=$(printf '%s\n' "$APK_URL" | sed -n 's#.*/download/\([^/]*\)/.*#\1#p')
+          version_text="${label:+$label${ver:+ $ver}}"
+          env_text="Pixel 6 (Android 14)"
+          echo "TEAMS_VERSION_TEXT=${version_text}" >> "$GITHUB_ENV"
+          echo "TEAMS_ENV_TEXT=${env_text}" >> "$GITHUB_ENV"
+          echo "Teams 카드 환경 값: ${version_text:-(없음)} / ${env_text:-(없음)}"
+
+      # 결과 카드를 Teams 그룹 채팅으로 보낸다(Teams 요청은 항상, 정기 실행은 통과가 아닐 때만 — 판단은 스크립트).
+      # 웹후크 주소는 시크릿으로만 받고 화면에 찍지 않는다. 알림이 실패해도 잡 결과를 바꾸지 않는다.
+      - name: Teams 결과 알림
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') }}
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        env:
+          TEAMS_RESULT_WEBHOOK_URL: ${{ secrets.TEAMS_RESULT_WEBHOOK_URL }}
+        run: |
+          python3 .github/scripts/teams_card.py \
+            --junit report.xml \
+            --step-outcome "${{ steps.test.outcome }}" \
+            --name "Maestro Android" \
+            --event "${{ github.event_name }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --job-status "${{ job.status }}" \
+            --started-at "${JOB_STARTED_AT:-}" \
+            --version-text "${TEAMS_VERSION_TEXT:-}" \
+            --env-text "${TEAMS_ENV_TEXT:-}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --artifact-url "${{ steps.upload.outputs.artifact-url }}" \
+            --out teams-card.json
+          if [ ! -f teams-card.json ]; then
+            echo "Teams 알림: 보내지 않음"
+          elif [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then
+            echo "Teams 알림: 시크릿 없음 — 보내지 않음"
+          else
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-max-time 60 --retry-all-errors \
+              -H 'Content-Type: application/json' --data-binary @teams-card.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
+            echo "Teams 알림 응답: ${code}"
+          fi
