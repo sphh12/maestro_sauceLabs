@@ -119,6 +119,7 @@
 ## 2026-12-21
 
 ### Changed
+- **테스트 잡 이름 `android`·`ios` → `regression-test`** — Actions 화면에서 웹 2개 · 모바일 4개 워크플로의 두 번째 잡이 같은 이름(`duplicate-check` → `regression-test`)으로 보이게 잡 ID를 바꾸고 화면 이름(「Android 에뮬레이터 회귀」 · 「iOS 시뮬레이터 회귀」)을 지웠다(사용자 요청). 플랫폼은 실행 화면 맨 위 워크플로 제목(`[Android]` · `[iOS]`)에 보인다. 동작은 같다. 잡 ID·이름을 참조하는 곳(다른 잡의 `needs` · `github.job` · Teams 카드 스크립트 · 브랜치 보호 필수 검사)이 없어 다른 설정은 바꾸지 않는다.
 - **중복 확인 잡 이름 `busy` → `duplicate-check`** — Actions 화면에서 이름만 보고도 하는 일을 알 수 있게 잡·단계 ID와 참조(`needs` · 출력 `skip`)를 바꿨다(사용자 요청). 동작은 같다. Teams 흐름은 잡 ID를 쓰지 않아 설정을 바꾸지 않는다. 스크립트 명령 `teams_card.py busy`는 화면에 안 보여 그대로 둔다.
 
 ## 2026-12-18
