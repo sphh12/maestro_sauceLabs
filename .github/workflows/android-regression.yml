@@ -73,11 +73,11 @@ jobs:
       - name: 실패 목록 받기 (Teams 재실행)
         if: ${{ github.event.client_payload.mode == 'failed' }}
         continue-on-error: true
-        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        timeout-minutes: 1   # 앞 잡의 제한이 5분이라 테스트 잡(3분)보다 짧게 끊는다
         uses: actions/download-artifact@v8
         with:
           name: teams-failed-tests
-          path: teams-failed
+          path: ${{ runner.temp }}/teams-failed   # 확인하기 전이라 작업 폴더 밖에 푼다
           run-id: ${{ github.event.client_payload.run_id }}
           github-token: ${{ github.token }}
       - name: 같은 테스트 실행 중인지 확인 (Teams)
@@ -106,7 +106,7 @@ jobs:
             --api "${{ github.api_url }}" \
             --mode="$RERUN_MODE" \
             --source-run="$SOURCE_RUN" \
-            --list teams-failed/failed-tests.json \
+            --list "${{ runner.temp }}/teams-failed/failed-tests.json" \
             --out teams-busy.json)
           # 「이미 실행 중」·「실패 목록 없음」 카드를 2xx 로 보냈을 때만 건너뛴다 — 보내지 못하면 요청이 말없이 사라지지 않게 테스트 잡으로 넘긴다
           # (실패 목록이 없으면 테스트 잡이 목록 확인에서 멈춘다). 「재실행 시작」 카드는 알림일 뿐이라 건너뛰지 않는다
@@ -153,7 +153,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: teams-failed-tests
-          path: teams-failed
+          path: ${{ runner.temp }}/teams-failed   # 확인하기 전이라 작업 폴더 밖에 푼다
           run-id: ${{ github.event.client_payload.run_id }}
           github-token: ${{ github.token }}
 
@@ -171,7 +171,7 @@ jobs:
             --run-id "${{ github.run_id }}" \
             --api "${{ github.api_url }}" \
             --source-run="$SOURCE_RUN" \
-            --list teams-failed/failed-tests.json \
+            --list "${{ runner.temp }}/teams-failed/failed-tests.json" \
             --out failed-items.txt
 
       # Maestro 는 JVM 기반이라 JDK 가 없으면 CLI 자체가 뜨지 않는다.
@@ -246,7 +246,11 @@ jobs:
             # --exclude-tags ios 가 필수다. config.yaml 글롭이 e2e/*.yaml 이라 iOS 전용
             # checkout_ios.yaml 까지 잡히는데, appId 가 iOS 번들ID 라 Android 에뮬에서 반드시 실패한다.
             # 게다가 config 의 continueOnFailure 가 false 라 거기서 전체 실행이 멈춘다.
-            maestro test --exclude-tags ios --format JUNIT --output report.xml --debug-output artifacts --flatten-debug-output .maestro
+            # 확인된 실패 목록(failed-items.txt)이 있으면 그 플로우만 돌린다(Teams 「재실행 - 실패만」). 그 밖에는 언제나 전체를 돌린다.
+            #   목록이 비었거나, 「실패만」인데 목록이 없으면 maestro 를 부르지 않고 실패로 끝낸다 — 말없이 전체가 돌지 않게.
+            #   mode 는 소문자로 바꿔 본다 — GitHub 식의 == 는 대소문자를 무시하는데 셸은 구분해서, 그대로 비교하면 서로 어긋난다.
+            #   줄마다 따로 실행되므로 if … fi 를 한 줄에 쓴다. xargs 는 공백 · 따옴표를 풀어 버리므로 줄바꿈을 NUL 로 바꿔 -0 으로 넘긴다.
+            if [ -f failed-items.txt ]; then [ -s failed-items.txt ] || { echo "실패 목록이 비었다 — 전체를 돌리지 않고 멈춘다"; exit 1; }; tr '\n' '\0' < failed-items.txt | xargs -0 maestro test --exclude-tags ios --format JUNIT --output report.xml --debug-output artifacts --flatten-debug-output; elif [ "$(printf '%s' "$TEAMS_RERUN_MODE" | tr '[:upper:]' '[:lower:]')" = failed ]; then echo "「실패만」인데 확인된 실패 목록이 없다 — 전체를 돌리지 않고 멈춘다"; exit 1; else maestro test --exclude-tags ios --format JUNIT --output report.xml --debug-output artifacts --flatten-debug-output .maestro; fi
 
       # Allure 3(Awesome) 리포트를 index.html 한 파일로 만든다 — JUnit XML 을 그대로 읽어 플로우별 결과·실패 사유를 보여 준다.
       #   내려받아 더블클릭(file://)으로 바로 열린다(설정: .github/allure/allurerc.mjs). 버전은 고정한다.
@@ -289,6 +293,32 @@ jobs:
           --artifact "maestro-report" --open "$([ -f allure-report/index.html ] && echo allure-report/index.html || echo report.xml)"
           --artifact-url "${{ steps.upload.outputs.artifact-url }}"
           --step-outcome "${{ steps.test.outcome }}"
+
+      # 실패한 테스트의 이름을 모아 올린다 — 결과 카드의 「재실행 - 실패만」을 누르면 다음 실행이 이 목록을 받아 그것만 돌린다.
+      # 실패가 없거나 목록을 못 만들면 파일이 없고, 그러면 올리지 않는다. 카드에서 「실패만」 버튼이 빠질 뿐 잡 결과는 그대로다.
+      - name: 실패 목록 만들기 (Teams 재실행용)
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') }}
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        run: |
+          python3 .github/scripts/teams_card.py failed-list \
+            --target "maestro-android" \
+            --path report.xml \
+            --job-status "${{ job.status }}" \
+            --out failed-tests.json
+
+      # overwrite: GitHub 에서 같은 실행을 다시 돌려도(시도 2) 이름이 겹쳐 실패하지 않게 한다(기본값은 같은 이름이 있으면 실패).
+      - name: 실패 목록 올리기 (Teams 재실행용)
+        id: failed-list-upload
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') && hashFiles('failed-tests.json') != '' }}
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        uses: actions/upload-artifact@v7
+        with:
+          name: teams-failed-tests
+          path: failed-tests.json
+          retention-days: 7
+          overwrite: true
 
       # 결과 카드 정보 줄의 버전·환경 칸 값을 모은다. 못 읽은 칸은 비워 두고(카드에서 생략), 실패해도 잡 결과는 그대로.
       # 취소된 잡에서도 「중단됨」 카드를 보내려고 always() — Teams 요청·정기 실행에서만 돈다.
@@ -335,6 +365,9 @@ jobs:
             --run-id "${{ github.run_id }}" \
             --mode="$TEAMS_RERUN_MODE" \
             --rerun-list failed-items.txt \
+            --failed-list failed-tests.json \
+            --failed-list-upload "${{ steps.failed-list-upload.outcome }}" \
+            --maestro-flows .maestro \
             --out teams-card.json
           if [ ! -f teams-card.json ]; then
             echo "Teams 알림: 보내지 않음"

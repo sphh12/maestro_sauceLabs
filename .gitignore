@@ -35,3 +35,7 @@ __pycache__/
 # CI 에서 만드는 Allure 3 리포트(로컬에 생겨도 커밋하지 않는다)
 allure-results/
 allure-report/
+
+# Teams 「재실행 - 실패만」 목록 (커밋되면 정기 · push 실행도 그 목록만 돈다)
+failed-items.txt
+failed-tests.json
