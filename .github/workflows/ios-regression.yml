@@ -161,10 +161,12 @@ jobs:
         with:
           name: "maestro-report-ios"
           # ios-esc-loop.log — 키보드 우회 Escape 루프의 호출별 기록(.github/scripts/ios_esc_loop.py)
+          # artifacts-ios-attempt1 — 드라이버 문제로 재시도했을 때만 생기는 1차 기록(.github/scripts/run-ios-ci.sh)
           path: |
             report-ios.xml
             allure-report/
             artifacts-ios/
+            artifacts-ios-attempt1/
             ios-esc-loop.log
           retention-days: 30
           if-no-files-found: warn
@@ -209,6 +211,8 @@ jobs:
                       print(d["name"] + " (iOS " + v + ")")
                       raise SystemExit
           ' 2>/dev/null || true)
+          # 드라이버 문제로 재시도했으면 환경 칸 뒤에 표시한다(run-ios-ci.sh 가 남긴 값)
+          if [ -n "${IOS_DRIVER_RETRY:-}" ]; then env_text="${env_text:+${env_text} · }${IOS_DRIVER_RETRY}"; fi
           echo "TEAMS_VERSION_TEXT=${version_text}" >> "$GITHUB_ENV"
           echo "TEAMS_ENV_TEXT=${env_text}" >> "$GITHUB_ENV"
           echo "Teams 카드 환경 값: ${version_text:-(없음)} / ${env_text:-(없음)}"

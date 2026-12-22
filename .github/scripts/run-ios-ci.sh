@@ -117,9 +117,11 @@ echo "::group::iOS 플로우 실행"
 #   예전 쉘 루프는 출력을 /dev/null 로 버려 실패해도 근거가 남지 않았다.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ESC_LOG="ios-esc-loop.log"
-python3 "$SCRIPT_DIR/ios_esc_loop.py" "$IOS_UDID" "$ESC_LOG" &
-ESC_PID=$!
-cleanup() {
+MAESTRO_OUT="maestro-output.txt"      # 화면 출력 사본 — 드라이버가 안 뜬 실패는 여기에만 남는다
+ATTEMPT1_DIR="artifacts-ios-attempt1"  # 재시도하면 1차 기록을 여기로 옮긴다(아티팩트 업로드 대상)
+ESC_PID=""
+stop_esc_loop() {
+  [ -n "$ESC_PID" ] || return 0
   # SIGTERM 을 받으면 루프가 진행 중인 호출을 끊고 요약을 쓴 뒤 끝난다.
   # 끝날 때까지 기다려야 요약이 잘리지 않고, 다음 업로드 스텝이 완성된 로그를 가져간다.
   # 단 무한정 기다리지 않는다(최대 10초 뒤 강제 종료) — 여기서 막히면 job timeout(60분)까지 가서
@@ -136,29 +138,79 @@ cleanup() {
   local watchdog=$!
   wait "$ESC_PID" 2>/dev/null || true
   kill "$watchdog" 2>/dev/null || true
+  ESC_PID=""
 }
-trap cleanup EXIT
+trap stop_esc_loop EXIT
 
-# 루프가 시작 직후 죽었으면(경로·import 오류 등) Maestro 가 키보드 우회 없이 돌아
-# 'To Payment' 를 못 찾는 '앱 회귀'처럼 보이는 실패가 난다(위 idb 키 전송 확인이 막으려던 상황). 여기서 멈춘다.
-sleep 2
-if ! kill -0 "$ESC_PID" 2>/dev/null; then
-  echo "Escape 루프가 시작 직후 종료됐다 — 키보드 우회가 동작하지 않으므로 중단한다."
-  cat "$ESC_LOG" 2>/dev/null || true
-  exit 1
-fi
+start_esc_loop() {
+  python3 "$SCRIPT_DIR/ios_esc_loop.py" "$IOS_UDID" "$ESC_LOG" &
+  ESC_PID=$!
+  # 루프가 시작 직후 죽었으면(경로·import 오류 등) Maestro 가 키보드 우회 없이 돌아
+  # 'To Payment' 를 못 찾는 '앱 회귀'처럼 보이는 실패가 난다(위 idb 키 전송 확인이 막으려던 상황). 여기서 멈춘다.
+  sleep 2
+  if ! kill -0 "$ESC_PID" 2>/dev/null; then
+    echo "Escape 루프가 시작 직후 종료됐다 — 키보드 우회가 동작하지 않으므로 중단한다."
+    cat "$ESC_LOG" 2>/dev/null || true
+    return 1
+  fi
+}
 
-set +e
-maestro --device "$IOS_UDID" test \
-  --include-tags ios \
-  --format JUNIT \
-  --output report-ios.xml \
-  --debug-output artifacts-ios \
-  --flatten-debug-output \
-  .maestro
-MAESTRO_EXIT=$?
-set -e
+# Maestro 를 한 번 돌리고 종료 코드를 MAESTRO_EXIT 에 남긴다
+run_maestro() {
+  set +e
+  maestro --device "$IOS_UDID" test \
+    --include-tags ios \
+    --format JUNIT \
+    --output report-ios.xml \
+    --debug-output artifacts-ios \
+    --flatten-debug-output \
+    .maestro 2>&1 | tee "$MAESTRO_OUT"
+  MAESTRO_EXIT=${PIPESTATUS[0]}
+  set -e
+}
+
+# 명령에 시간 상한(초)을 건다 — macOS 에는 timeout 명령이 없다.
+# 시뮬레이터가 고장 난 상태에서 복구 명령이 멈추면 job timeout(60분)까지 가서 리포트까지 사라진다.
+limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+
+# 시뮬레이터를 껐다 켜고 키보드 우회까지 다시 준비한다. 하나라도 안 되면 실패(1)를 돌려준다.
+# 초기화(erase)는 하지 않는다 — 앱을 다시 설치하고 첫 부팅 작업(Data Migration)도 다시 해야 해서 더 오래 걸린다.
+recover_simulator() {
+  pkill -f "xcodebuild test-without-building" || true   # 1차에서 남은 드라이버 실행
+  limit 30 idb kill || true                             # 꺼진 시뮬레이터에 붙어 있는 companion 정리
+  limit 60 xcrun simctl shutdown "$IOS_UDID" || true
+  limit 60 xcrun simctl boot "$IOS_UDID" || true        # 이미 켜져 있으면 비-0 — 판정은 bootstatus 로 한다
+  limit 420 xcrun simctl bootstatus "$IOS_UDID" -b \
+    && limit 60 idb connect "$IOS_UDID" \
+    && limit 60 idb ui key 41 --udid "$IOS_UDID"
+}
+
+note() { echo "$1"; echo "$1" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+
+start_esc_loop
+run_maestro
 echo "::endgroup::"
+
+# 드라이버가 안 뜨거나 도중에 끊긴 실패만 1회 재시도한다. 앱 동작이 달라서 난 실패는 재시도하지 않는다(ios_driver_failure.py).
+if [ "$MAESTRO_EXIT" -ne 0 ] && REASON="$(python3 "$SCRIPT_DIR/ios_driver_failure.py" report-ios.xml "$MAESTRO_OUT")"; then
+  echo "::group::드라이버 문제로 재시도 — $REASON"
+  stop_esc_loop
+  if recover_simulator; then
+    mkdir -p "$ATTEMPT1_DIR"
+    for f in artifacts-ios/* report-ios.xml "$ESC_LOG" "$MAESTRO_OUT"; do
+      if [ -e "$f" ]; then mv "$f" "$ATTEMPT1_DIR/"; fi
+    done
+    start_esc_loop
+    run_maestro
+    if [ "$MAESTRO_EXIT" -eq 0 ]; then RETRY="재시도 후 통과"; else RETRY="재시도도 실패"; fi
+    # 뒤 단계(Teams 결과 카드)가 읽는다
+    echo "IOS_DRIVER_RETRY=$RETRY" >> "${GITHUB_ENV:-/dev/null}"
+    note "🔁 **$RETRY** — 1차 실패: $REASON (1차 기록: 아티팩트의 \`$ATTEMPT1_DIR/\`)"
+  else
+    note "⚠️ **재시도하지 못했어요** — 시뮬레이터를 다시 켜지 못했어요. 1차 실패: $REASON"
+  fi
+  echo "::endgroup::"
+fi
 
 echo "maestro exit=$MAESTRO_EXIT"
 exit "$MAESTRO_EXIT"
