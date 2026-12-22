@@ -27,6 +27,10 @@ concurrency:
 
 env:
   MAESTRO_CLI_NO_ANALYTICS: "1"
+  # XCTest 드라이버가 뜰 때까지 기다리는 한도(ms) — 기본값 120초를 300초로 늘린다.
+  #   느린 러너에서는 성공한 실행도 112초까지 걸렸고, 120초를 넘기면 테스트를 시작하지도 못하고 실패한다
+  #   (`iOS driver not ready in time`: 2026-12-11 · 12-16 · 12-22). 최대치일 뿐이라 드라이버가 뜨면 바로 시작한다.
+  MAESTRO_DRIVER_STARTUP_TIMEOUT: "300000"
   # 대상 앱은 공개 테스트용 — apps/ 가 gitignore 라 CI 에서 릴리스에서 받는다.
   IOS_APP_URL: "https://github.com/saucelabs/my-demo-app-ios/releases/download/2.2.2/SauceLabs-Demo-App.Simulator.zip"
   IOS_APP_PATH: "apps/ios/SauceLabs-Demo-App.Simulator.zip"
