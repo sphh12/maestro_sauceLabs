@@ -155,10 +155,23 @@ start_esc_loop() {
   fi
 }
 
-# Maestro 를 한 번 돌리고 종료 코드를 MAESTRO_EXIT 에 남긴다
+# 명령에 시간 상한(초)을 건다 — macOS 에는 timeout 명령이 없다.
+limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+
+# 이 스크립트는 잡 시작 55분 안에 끝낸다. job timeout(60분)에 걸리면 '취소'로 처리돼 리포트·1차 기록이 업로드되지 않는다.
+# JOB_STARTED_AT 은 워크플로우가 남긴 잡 시작 시각(초)이고, 없으면(로컬 실행) 이 스크립트가 시작한 때로 본다.
+DEADLINE=$(( ${JOB_STARTED_AT:-$(( $(date +%s) - SECONDS ))} + 55 * 60 ))
+RETRY_MIN=$((20 * 60))   # 재시도에 필요한 최소 시간(초) — 시뮬레이터 재시작 상한 11.5분 + 2차 실행
+time_left() {
+  local left=$(( DEADLINE - $(date +%s) ))
+  if [ "$left" -lt 1 ]; then left=1; fi   # 0 이면 상한이 꺼진다
+  echo "$left"
+}
+
+# Maestro 를 한 번 돌리고 종료 코드를 MAESTRO_EXIT 에 남긴다(시간이 다 되어 끊기면 142)
 run_maestro() {
   set +e
-  maestro --device "$IOS_UDID" test \
+  limit "$(time_left)" maestro --device "$IOS_UDID" test \
     --include-tags ios \
     --format JUNIT \
     --output report-ios.xml \
@@ -168,10 +181,6 @@ run_maestro() {
   MAESTRO_EXIT=${PIPESTATUS[0]}
   set -e
 }
-
-# 명령에 시간 상한(초)을 건다 — macOS 에는 timeout 명령이 없다.
-# 시뮬레이터가 고장 난 상태에서 복구 명령이 멈추면 job timeout(60분)까지 가서 리포트까지 사라진다.
-limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
 
 # 시뮬레이터를 껐다 켜고 키보드 우회까지 다시 준비한다. 하나라도 안 되면 실패(1)를 돌려준다.
 # 초기화(erase)는 하지 않는다 — 앱을 다시 설치하고 첫 부팅 작업(Data Migration)도 다시 해야 해서 더 오래 걸린다.
@@ -185,29 +194,39 @@ recover_simulator() {
     && limit 60 idb ui key 41 --udid "$IOS_UDID"
 }
 
-note() { echo "$1"; echo "$1" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+# 재시도 결과를 남긴다: $1 = 짧은 표시(뒤 단계의 Teams 카드가 읽는다), $2 = 설명
+report_retry() {
+  echo "IOS_DRIVER_RETRY=$1" >> "${GITHUB_ENV:-/dev/null}"
+  echo "::warning title=iOS 드라이버 재시도::$1 — $2"   # 정기 실행이 통과하면 Teams 카드가 안 가므로 실행 화면 주석에도 남긴다
+  echo "🔁 **$1** — $2 (아래 표의 '재시도 후 통과' 수에는 들어가지 않아요)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
 
 start_esc_loop
 run_maestro
 echo "::endgroup::"
 
 # 드라이버가 안 뜨거나 도중에 끊긴 실패만 1회 재시도한다. 앱 동작이 달라서 난 실패는 재시도하지 않는다(ios_driver_failure.py).
+# 재시도하지 못하면 1차 결과(report-ios.xml · 종료 코드)를 그대로 남긴다.
 if [ "$MAESTRO_EXIT" -ne 0 ] && REASON="$(python3 "$SCRIPT_DIR/ios_driver_failure.py" report-ios.xml "$MAESTRO_OUT")"; then
   echo "::group::드라이버 문제로 재시도 — $REASON"
   stop_esc_loop
-  if recover_simulator; then
+  if [ "$(time_left)" -lt "$RETRY_MIN" ]; then
+    report_retry "재시도하지 못함" "재시도에 필요한 시간(20분)이 남지 않았어요. 1차 실패: $REASON"
+  elif ! recover_simulator; then
+    report_retry "재시도하지 못함" "시뮬레이터를 다시 켜지 못했어요. 1차 실패: $REASON"
+  else
     mkdir -p "$ATTEMPT1_DIR"
     for f in artifacts-ios/* report-ios.xml "$ESC_LOG" "$MAESTRO_OUT"; do
       if [ -e "$f" ]; then mv "$f" "$ATTEMPT1_DIR/"; fi
     done
-    start_esc_loop
-    run_maestro
-    if [ "$MAESTRO_EXIT" -eq 0 ]; then RETRY="재시도 후 통과"; else RETRY="재시도도 실패"; fi
-    # 뒤 단계(Teams 결과 카드)가 읽는다
-    echo "IOS_DRIVER_RETRY=$RETRY" >> "${GITHUB_ENV:-/dev/null}"
-    note "🔁 **$RETRY** — 1차 실패: $REASON (1차 기록: 아티팩트의 \`$ATTEMPT1_DIR/\`)"
-  else
-    note "⚠️ **재시도하지 못했어요** — 시뮬레이터를 다시 켜지 못했어요. 1차 실패: $REASON"
+    if start_esc_loop; then
+      run_maestro
+      if [ "$MAESTRO_EXIT" -eq 0 ]; then RETRY="재시도 후 통과"; else RETRY="재시도도 실패"; fi
+      report_retry "$RETRY" "1차 실패: $REASON. 1차 기록은 아티팩트의 $ATTEMPT1_DIR 폴더에 있어요."
+    else
+      if [ -e "$ATTEMPT1_DIR/report-ios.xml" ]; then cp "$ATTEMPT1_DIR/report-ios.xml" .; fi
+      report_retry "재시도하지 못함" "키보드 우회(Escape 루프)가 다시 켜지지 않았어요. 1차 실패: $REASON"
+    fi
   fi
   echo "::endgroup::"
 fi
