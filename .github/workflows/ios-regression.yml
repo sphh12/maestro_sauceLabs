@@ -4,7 +4,8 @@
 # 소프트키보드 우회·좌표 탭). 같은 워크플로에 job 으로 붙이면 iOS 문제로 Android 회귀까지 붉어진다.
 # 같은 이유로 push/PR 트리거도 일부러 넣지 않는다 — 커밋마다 붉어지면 신호가 아니라 소음이 된다.
 name: "[iOS] Maestro - My Demo App"
-run-name: "${{ github.event_name == 'schedule' && '[Daily] Regression Test' || github.event_name == 'workflow_dispatch' && '[Manual] Regression Test' || github.event_name == 'repository_dispatch' && '[Teams] Regression Test' || '' }}"
+# Teams 카드의 재실행 버튼으로 시작한 실행은 제목 뒤에 「- 실패만」·「- 전체」를 붙인다.
+run-name: "${{ github.event_name == 'schedule' && '[Daily] Regression Test' || github.event_name == 'workflow_dispatch' && '[Manual] Regression Test' || github.event_name == 'repository_dispatch' && (github.event.client_payload.mode == 'failed' && '[Teams] Regression Test - 실패만' || github.event.client_payload.mode == 'all' && '[Teams] Regression Test - 전체' || '[Teams] Regression Test') || '' }}"
 
 on:
   # Actions 탭 수동 실행 (기본 브랜치의 파일만 버튼이 노출됨)
@@ -37,6 +38,7 @@ env:
 
 jobs:
   # 같은 테스트에 Teams 요청이 이미 돌고 있으면 이번 요청은 건너뛰고 「이미 실행 중」 카드를 보낸다(설계 14절).
+  # 카드의 재실행 버튼으로 온 요청이면 「재실행 시작」 카드를, 「실패만」인데 실패 목록을 쓸 수 없으면 「실패 목록 없음」 카드를 보낸다.
   # 확인이 실패해도 테스트는 막지 않는다 — 테스트 잡은 skip=true 일 때만 건너뛴다.
   duplicate-check:
     if: ${{ github.event_name == 'repository_dispatch' }}
@@ -52,12 +54,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/scripts
+      # 「재실행 - 실패만」이면 버튼이 있던 카드의 실행(run_id)이 남긴 실패 목록을 받는다.
+      # 못 받아도 넘어간다 — 목록을 쓸 수 있는지는 다음 단계가 확인한다.
+      - name: 실패 목록 받기 (Teams 재실행)
+        if: ${{ github.event.client_payload.mode == 'failed' }}
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        uses: actions/download-artifact@v8
+        with:
+          name: teams-failed-tests
+          path: teams-failed
+          run-id: ${{ github.event.client_payload.run_id }}
+          github-token: ${{ github.token }}
       - name: 같은 테스트 실행 중인지 확인 (Teams)
         id: duplicate-check
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TEAMS_RESULT_WEBHOOK_URL: ${{ secrets.TEAMS_RESULT_WEBHOOK_URL }}
+          # 재실행 버튼이 보낸 값 — 명령에 바로 끼우지 않고 환경 변수로만 받는다
+          RERUN_MODE: ${{ github.event.client_payload.mode }}
+          SOURCE_RUN: ${{ github.event.client_payload.run_id }}
         run: |
           if [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then
             # 알림을 끈 상태(시크릿 없음)면 건너뛰지 않는다 — 요청이 말없이 사라지지 않게
@@ -65,24 +82,30 @@ jobs:
             echo "Teams 중복 확인: 시크릿 없음 — 확인하지 않고 테스트를 돌린다"
             exit 0
           fi
-          python3 .github/scripts/teams_card.py busy \
+          # 판단은 한 낱말로 나온다: busy(이미 실행 중) · nolist(실패 목록 없음) · rerun(재실행 시작) · 빈 값(보낼 카드 없음)
+          decision=$(python3 .github/scripts/teams_card.py busy \
             --name "Maestro iOS" \
+            --target "maestro-ios" \
             --repo "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
             --run-attempt "${{ github.run_attempt }}" \
             --api "${{ github.api_url }}" \
-            --out teams-busy.json
-          # 「이미 실행 중」 카드를 2xx 로 보냈을 때만 건너뛴다 — 보내지 못하면 요청이 말없이 사라지지 않게 테스트를 돌린다
+            --mode="$RERUN_MODE" \
+            --source-run="$SOURCE_RUN" \
+            --list teams-failed/failed-tests.json \
+            --out teams-busy.json)
+          # 「이미 실행 중」·「실패 목록 없음」 카드를 2xx 로 보냈을 때만 건너뛴다 — 보내지 못하면 요청이 말없이 사라지지 않게 테스트 잡으로 넘긴다
+          # (실패 목록이 없으면 테스트 잡이 목록 확인에서 멈춘다). 「재실행 시작」 카드는 알림일 뿐이라 건너뛰지 않는다
           skip=false
-          if [ ! -f teams-busy.json ]; then
-            echo "Teams 중복 확인: 앞선 실행 없음 — 테스트를 돌린다"
+          if [ -z "$decision" ]; then
+            echo "Teams 중복 확인: 보낼 카드 없음 — 테스트 잡으로 넘긴다"
           else
             code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-max-time 60 --retry-all-errors \
               -H 'Content-Type: application/json' --data-binary @teams-busy.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
-            case "$code" in
-              2??) skip=true
-                   echo "Teams 중복 확인: 이미 실행 중 카드 응답 ${code} — 이번 요청은 건너뛴다" ;;
-              *)   echo "Teams 중복 확인: 이미 실행 중 카드를 보내지 못함(응답 ${code}) — 테스트를 돌린다" ;;
+            case "${decision}:${code}" in
+              busy:2??|nolist:2??) skip=true
+                   echo "Teams 중복 확인: ${decision} 카드 응답 ${code} — 이번 요청은 건너뛴다" ;;
+              *)   echo "Teams 중복 확인: ${decision} 카드 응답 ${code} — 테스트 잡으로 넘긴다" ;;
             esac
           fi
           echo "skip=${skip}" >> "$GITHUB_OUTPUT"
@@ -93,6 +116,12 @@ jobs:
     if: ${{ !cancelled() && needs.duplicate-check.outputs.skip != 'true' }}
     runs-on: macos-latest
     timeout-minutes: 60
+    # actions: read — 「재실행 - 실패만」이 다른 실행이 남긴 실패 목록(아티팩트)을 받을 때 쓴다
+    permissions:
+      actions: read
+      contents: read
+    env:
+      TEAMS_RERUN_MODE: ${{ github.event.client_payload.mode }}   # 재실행 버튼이 보낸 값(failed · all). 그 밖의 실행은 빈 값
 
     steps:
       # 걸린 시간(결과 카드 제목 끝)을 재려고 잡 시작 시각을 남긴다
@@ -100,6 +129,24 @@ jobs:
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
+
+      # Maestro iOS 는 플로우가 1개라 「실패만」이 없다 — 받기 단계 없이 확인만 두어, 그런 요청이 오면 항상 멈춘다.
+      # 목록이 없거나 믿을 수 없으면 여기서 실패로 끝낸다 — 「실패만」을 눌렀는데 말없이 전체가 돌지 않게.
+      - name: 실패 목록 확인 (Teams 재실행)
+        if: ${{ github.event.client_payload.mode == 'failed' }}
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.client_payload.run_id }}
+        run: |
+          python3 .github/scripts/teams_card.py check-list \
+            --target "maestro-ios" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --api "${{ github.api_url }}" \
+            --source-run="$SOURCE_RUN" \
+            --list teams-failed/failed-tests.json \
+            --out failed-items.txt
 
       # Maestro 는 JVM 기반이라 JDK 가 없으면 CLI 자체가 뜨지 않는다.
       - uses: actions/setup-java@v6
@@ -238,6 +285,10 @@ jobs:
             --env-text "${TEAMS_ENV_TEXT:-}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --artifact-url "${{ steps.upload.outputs.artifact-url }}" \
+            --target "maestro-ios" \
+            --run-id "${{ github.run_id }}" \
+            --mode="$TEAMS_RERUN_MODE" \
+            --rerun-list failed-items.txt \
             --out teams-card.json
           if [ ! -f teams-card.json ]; then
             echo "Teams 알림: 보내지 않음"
