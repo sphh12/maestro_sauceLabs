@@ -161,7 +161,7 @@ limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
 # 이 스크립트는 잡 시작 55분 안에 끝낸다. job timeout(60분)에 걸리면 '취소'로 처리돼 리포트·1차 기록이 업로드되지 않는다.
 # JOB_STARTED_AT 은 워크플로우가 남긴 잡 시작 시각(초)이고, 없으면(로컬 실행) 이 스크립트가 시작한 때로 본다.
 DEADLINE=$(( ${JOB_STARTED_AT:-$(( $(date +%s) - SECONDS ))} + 55 * 60 ))
-RETRY_MIN=$((20 * 60))   # 재시도에 필요한 최소 시간(초) — 시뮬레이터 재시작 상한 11.5분 + 2차 실행
+RETRY_MIN=$((25 * 60))   # 재시도에 필요한 최소 시간(초) — 시뮬레이터 재시작 상한 11.5분 + 드라이버 대기 5분 + 플로우
 time_left() {
   local left=$(( DEADLINE - $(date +%s) ))
   if [ "$left" -lt 1 ]; then left=1; fi   # 0 이면 상한이 꺼진다
@@ -211,7 +211,7 @@ if [ "$MAESTRO_EXIT" -ne 0 ] && REASON="$(python3 "$SCRIPT_DIR/ios_driver_failur
   echo "::group::드라이버 문제로 재시도 — $REASON"
   stop_esc_loop
   if [ "$(time_left)" -lt "$RETRY_MIN" ]; then
-    report_retry "재시도하지 못함" "재시도에 필요한 시간(20분)이 남지 않았어요. 1차 실패: $REASON"
+    report_retry "재시도하지 못함" "재시도에 필요한 시간(25분)이 남지 않았어요. 1차 실패: $REASON"
   elif ! recover_simulator; then
     report_retry "재시도하지 못함" "시뮬레이터를 다시 켜지 못했어요. 1차 실패: $REASON"
   else
@@ -224,9 +224,10 @@ if [ "$MAESTRO_EXIT" -ne 0 ] && REASON="$(python3 "$SCRIPT_DIR/ios_driver_failur
       if [ "$MAESTRO_EXIT" -eq 0 ]; then RETRY="재시도 후 통과"; else RETRY="재시도도 실패"; fi
       report_retry "$RETRY" "1차 실패: $REASON. 1차 기록은 아티팩트의 $ATTEMPT1_DIR 폴더에 있어요."
     else
-      if [ -e "$ATTEMPT1_DIR/report-ios.xml" ]; then cp "$ATTEMPT1_DIR/report-ios.xml" .; fi
       report_retry "재시도하지 못함" "키보드 우회(Escape 루프)가 다시 켜지지 않았어요. 1차 실패: $REASON"
     fi
+    # 2차가 결과를 남기지 못했으면(드라이버 미기동·시간 초과) 1차 결과를 되돌린다 — 없으면 요약이 '결과 파일 없음'으로 나온다
+    if [ ! -e report-ios.xml ] && [ -e "$ATTEMPT1_DIR/report-ios.xml" ]; then cp "$ATTEMPT1_DIR/report-ios.xml" .; fi
   fi
   echo "::endgroup::"
 fi
