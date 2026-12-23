@@ -175,12 +175,14 @@ def bar_counts(passed: int, failed: int, skipped: int, cells: int = 20) -> tuple
 NBSP = " "
 MAX_FAILURES = 5     # 실패 목록에 보일 최대 개수
 MAX_REASON = 120     # 실패 사유 글자 수
-BAND = {"pass": "good", "fail": "attention", "noresult": "attention", "cancelled": "warning", "jobfail": "warning"}
+BAND = {"pass": "good", "fail": "attention", "noresult": "attention", "cancelled": "warning", "jobfail": "warning",
+        "notstarted": "warning"}
 ICON = {"good": "✅", "attention": "❌", "warning": "⚠️"}
 MSG_MISSING = "⚠️ 결과 파일이 없어요 — 테스트가 시작되기 전에 멈췄을 수 있어요."
 MSG_EMPTY = "⚠️ 실행된 테스트가 없어요."
 MSG_CANCELLED = "시간 제한을 넘었거나 실행이 취소됐어요."
 MSG_JOBFAIL = "테스트는 모두 통과했지만 리포트 만들기 같은 뒤 단계가 실패했어요."
+MSG_NOT_STARTED = "GitHub 서버를 배정받지 못했거나 시작 전에 취소돼서, 테스트가 돌지 않았어요."
 MSG_FALLBACK = "실행 기록에서 결과를 확인하세요."
 MSG_OVERRUN = "⚠️ 실패 목록보다 많은 테스트가 돌았어요"
 HINT = "🔒 권한이 있는 사람만 · 3일 안에 한 번만 · 3일이 지나면 눌러도 실행되지 않아요"
@@ -348,6 +350,8 @@ def build_card(state: str, result: dict | None, meta: dict) -> dict:
         view = report + view
     elif state == "cancelled":
         status, body = ["중단됨"], [tb(MSG_CANCELLED, spacing="Medium")]
+    elif state == "notstarted":  # card_state() 가 아니라 뒤 잡(not-started 명령)이 정한다
+        status, body = ["시작하지 못함"], [tb(MSG_NOT_STARTED, spacing="Medium")]
     else:  # jobfail
         status, body = ["테스트 통과", "뒤 단계 실패"], [tb(MSG_JOBFAIL, spacing="Medium")]
 
@@ -378,6 +382,7 @@ MSG_BUSY = "이번 요청은 건너뛰었어요. 실행 중인 테스트가 끝�
 MSG_RERUN = "끝나면 결과 카드가 와요."
 MSG_NO_LIST = "실패한 테스트 목록을 찾지 못해 실행하지 않았어요. 전체로 다시 돌려 주세요."
 API_DEFAULT = "https://api.github.com"
+TEST_JOB = "regression-test"   # 테스트 잡 ID — 워크플로우 6개가 같다
 
 
 def find_blocker(runs: list[dict], my_id: int, my_attempt: int, ignore_id: int | None = None) -> dict | None:
@@ -429,8 +434,24 @@ def api_get(url, token):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def run_test_job(args, run) -> dict:
+    """실행의 테스트 잡 정보. 목록에 없으면 빈 사전. run 은 실행 번호(뒤에 /attempts/<시도> 를 붙일 수 있다)."""
+    jobs = api_get(f"{args.api.rstrip('/')}/repos/{args.repo}/actions/runs/{run}/jobs",
+                   os.environ.get("GITHUB_TOKEN", "")).get("jobs", [])
+    return next((job for job in jobs if job.get("name") == TEST_JOB), {})
+
+
+def test_ended(args, run_id) -> bool:
+    """그 실행의 테스트가 이미 끝났는지. 결과 카드가 간 뒤에도 뒤 잡이 끝날 때까지 실행은 잠깐 더 돈다."""
+    try:
+        return run_test_job(args, run_id).get("status") == "completed"
+    except Exception as exc:  # 모르면 아직 도는 것으로 본다
+        debug(f"앞선 실행의 잡 확인 실패: {exc_text(exc)}")
+        return False
+
+
 def earlier_run(args, ignore_id):
-    """앞선 Teams 실행. 확인이 실패하면 None — 테스트를 막지 않는다."""
+    """앞선 Teams 실행(테스트가 아직 안 끝난 것). 확인이 실패하면 None — 테스트를 막지 않는다."""
     try:
         token = os.environ.get("GITHUB_TOKEN", "")
         api = args.api.rstrip("/")
@@ -438,7 +459,11 @@ def earlier_run(args, ignore_id):
         run = api_get(f"{api}/repos/{args.repo}/actions/runs/{my_id}", token)
         runs = api_get(f"{api}/repos/{args.repo}/actions/workflows/{run['workflow_id']}/runs"
                        f"?event=repository_dispatch&per_page=100", token).get("workflow_runs", [])
-        return find_blocker(runs, my_id, to_int(args.run_attempt, 1), ignore_id)
+        while True:
+            blocker = find_blocker(runs, my_id, to_int(args.run_attempt, 1), ignore_id)
+            if blocker is None or not test_ended(args, blocker["id"]):
+                return blocker
+            runs = [r for r in runs if r is not blocker]
     except Exception as exc:
         debug(f"busy 확인 실패 — 막지 않아요: {exc_text(exc)}")
         return None
@@ -499,6 +524,70 @@ def busy_main(argv: list[str]) -> int:
         debug(f"busy 판단 실패 — 막지 않아요: {exc!r}")
     debug(f"busy 판단={decision or '진행'}")
     print(decision)
+    return 0
+
+
+# ── 뒤 잡 판단: 테스트 잡이 시작하지 못함 ─────────────────────
+
+API_WAITS = (0, 10, 20)   # 잡 정보를 못 읽었거나 아직 안 끝난 것으로 나오면 이만큼(초) 기다렸다 다시 읽는다
+
+
+def not_started(job: dict) -> bool:
+    """끝난 잡이 단계를 하나도 돌지 못했는지. 건너뛴 잡은 아니다.
+
+    단계가 0개여도 서버(러너)를 받았으면 돌았던 것이다 — 25분 돈 잡의 단계 기록이 0개로 남은 적이 있다(2026-11-13).
+    """
+    return job.get("conclusion") != "skipped" and not job.get("steps") and not job.get("runner_id")
+
+
+def ended_test_job(args) -> dict:
+    """이번 시도의 끝난 테스트 잡. 서버가 모자랄 때는 GitHub 장애가 겹치기 쉬워 몇 번 다시 읽는다."""
+    for wait in API_WAITS:
+        time.sleep(wait)
+        try:
+            job = run_test_job(args, f"{args.run_id}/attempts/{args.run_attempt}")
+        except Exception as exc:
+            debug(f"테스트 잡 읽기 실패: {exc_text(exc)}")
+            continue
+        debug(f"테스트 잡: 상태={job.get('status')} 결론={job.get('conclusion')} 단계={len(job.get('steps') or [])} "
+              f"서버 배정={'예' if job.get('runner_id') else '아니오'}")
+        if job.get("status") == "completed":
+            return job
+    raise ValueError("테스트가 시작됐는지 확인하지 못했어요")
+
+
+def not_started_main(argv: list[str]) -> int:
+    """테스트 잡이 시작하지 못했으면 카드를 --out 에 쓴다. 항상 0.
+
+    결과 카드는 테스트 잡의 마지막 단계가 보내므로, 그 잡이 시작조차 못 하면 아무 카드도 가지 않는다.
+    """
+    parser = argparse.ArgumentParser(prog="teams_card.py not-started", description="테스트가 시작하지 못했다고 알리기")
+    parser.add_argument("--name", required=True, help="버튼 이름(예: Appium iOS)")
+    parser.add_argument("--target", required=True, help="테스트(예: appium-ios)")
+    parser.add_argument("--repo", required=True, help="owner/repo (github.repository)")
+    parser.add_argument("--run-id", required=True, help="github.run_id")
+    parser.add_argument("--run-attempt", default="1", help="github.run_attempt")
+    parser.add_argument("--api", default=API_DEFAULT, help="github.api_url")
+    parser.add_argument("--event", required=True, help="github.event_name")
+    parser.add_argument("--mode", default="", type=str.lower, help="재실행 버튼이 보낸 값(failed · all)")
+    parser.add_argument("--out", required=True)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        debug("not-started 인자 오류 — 카드를 만들지 않아요")
+        return 0
+    try:
+        stuck = not_started(ended_test_job(args))
+        attempt = to_int(args.run_attempt, 1)
+        send = stuck and should_send(args.event, attempt, "notstarted")
+        debug(f"테스트 시작={'못 함' if stuck else '함'} 이벤트={args.event} 보냄={'예' if send else '아니오'}")
+        if send:
+            write_card(args.out, build_card("notstarted", None, {
+                "name": args.name, "trigger": trigger_label(args.event, attempt, args.mode),
+                "run_url": f"https://github.com/{args.repo}/actions/runs/{args.run_id}",
+                "target": args.target, "run_id": args.run_id}))
+    except Exception as exc:  # 카드 문제로 실행 결과가 바뀌지 않게 한다
+        debug(f"카드를 만들지 않아요: {exc_text(exc)}")
     return 0
 
 
@@ -723,7 +812,8 @@ def rerun_meta(args, kind, path, result, list_count) -> dict:
 
 # ── 명령줄 ───────────────────────────────────────────────
 
-COMMANDS = {"busy": busy_main, "failed-list": failed_list_main, "check-list": check_list_main}
+COMMANDS = {"busy": busy_main, "not-started": not_started_main, "failed-list": failed_list_main,
+            "check-list": check_list_main}
 
 
 def parse_args(argv):

@@ -299,3 +299,48 @@ jobs:
               -H 'Content-Type: application/json' --data-binary @teams-card.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
             echo "Teams 알림 응답: ${code}"
           fi
+
+  # 테스트 잡이 시작조차 못 하면(서버를 배정받지 못했거나 시작 전에 취소) 결과 카드를 보낼 단계도 돌지 않는다.
+  # 그때 「시작하지 못함」 카드를 대신 보낸다. macOS 서버가 모자랄 때도 돌 수 있게 ubuntu 에서 돈다.
+  # 테스트가 통과했거나 중복 요청으로 건너뛰었으면 돌지 않고, 테스트가 돌다가 실패했으면 확인만 하고 끝난다.
+  # 서버를 못 받은 잡의 result 는 문서에 없는 값(abandoned)일 수 있다 — == 'failure' 처럼 바꾸지 않는다.
+  start-check:
+    needs: regression-test
+    if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') && needs.regression-test.result != 'success' && needs.regression-test.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true   # 이 잡이 실패해도 실행 결론은 그대로다
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: 테스트가 시작됐는지 확인 (Teams)
+        continue-on-error: true
+        timeout-minutes: 3   # 멈춰도 잡이 시간 제한까지 끌려가지 않게
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TEAMS_RESULT_WEBHOOK_URL: ${{ secrets.TEAMS_RESULT_WEBHOOK_URL }}
+          RERUN_MODE: ${{ github.event.client_payload.mode }}   # 재실행 버튼이 보낸 값 — 환경 변수로만 받는다
+        run: |
+          python3 .github/scripts/teams_card.py not-started \
+            --name "Maestro iOS" \
+            --target "maestro-ios" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --api "${{ github.api_url }}" \
+            --event "${{ github.event_name }}" \
+            --mode="$RERUN_MODE" \
+            --out teams-start.json
+          if [ ! -f teams-start.json ]; then
+            echo "Teams 알림: 보내지 않음"
+          elif [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then
+            echo "Teams 알림: 시크릿 없음 — 보내지 않음"
+          else
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-max-time 60 --retry-all-errors \
+              -H 'Content-Type: application/json' --data-binary @teams-start.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
+            echo "Teams 알림 응답: ${code}"
+          fi
