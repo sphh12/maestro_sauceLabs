@@ -304,6 +304,8 @@ jobs:
   # 그때 「시작하지 못함」 카드를 대신 보낸다. macOS 서버가 모자랄 때도 돌 수 있게 ubuntu 에서 돈다.
   # 테스트가 통과했거나 중복 요청으로 건너뛰었으면 돌지 않고, 테스트가 돌다가 실패했으면 확인만 하고 끝난다.
   # 서버를 못 받은 잡의 result 는 문서에 없는 값(abandoned)일 수 있다 — == 'failure' 처럼 바꾸지 않는다.
+  # 정기 실행의 1차 시도면 카드를 보내지 않고 30분 뒤 자동 재실행을 예약한다(ios-auto-retry.yml). 결과 카드는 2차 시도가 보낸다.
+  #   예약하지 못하면 지금처럼 카드를 보낸다. Teams 버튼으로 시작한 실행은 자동으로 다시 돌리지 않는다.
   start-check:
     needs: regression-test
     if: ${{ always() && (github.event_name == 'repository_dispatch' || github.event_name == 'schedule') && needs.regression-test.result != 'success' && needs.regression-test.result != 'skipped' }}
@@ -311,7 +313,7 @@ jobs:
     timeout-minutes: 5
     continue-on-error: true   # 이 잡이 실패해도 실행 결론은 그대로다
     permissions:
-      actions: read
+      actions: write   # 자동 재실행 예약(ios-auto-retry.yml 부르기)
       contents: read
     steps:
       - uses: actions/checkout@v7
@@ -335,6 +337,16 @@ jobs:
             --event "${{ github.event_name }}" \
             --mode="$RERUN_MODE" \
             --out teams-start.json
+          if [ -f teams-start.json ] && [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$GITHUB_RUN_ATTEMPT" = "1" ]; then
+            # 만들어 둔 카드를 함께 넘긴다 — 다시 돌리지 못하면 그쪽에서 그대로 보낸다
+            if timeout 30 gh workflow run ios-auto-retry.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+              -f run_id="$GITHUB_RUN_ID" -f card="$(cat teams-start.json)"; then
+              rm teams-start.json
+              echo "macOS 서버를 배정받지 못했어요 — 30분 뒤 자동으로 한 번 다시 돌려요." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "자동 재실행을 예약하지 못했어요 — 카드를 보내요."
+            fi
+          fi
           if [ ! -f teams-start.json ]; then
             echo "Teams 알림: 보내지 않음"
           elif [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then

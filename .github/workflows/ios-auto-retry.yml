@@ -1,0 +1,82 @@
+# iOS 정기 실행이 macOS 서버를 배정받지 못해 시작하지 못했을 때, 30분 뒤 같은 실행을 한 번만 다시 돌린다.
+#
+# - ios-regression.yml 의 start-check 잡이 부른다. 통과한 날이나 테스트가 돌다가 실패한 날에는 돌지 않는다.
+# - 실행은 끝나기 전에 자기를 다시 돌릴 수 없어서 워크플로를 나눴다.
+# - 다시 돌린 결과는 원래 실행의 2차 시도(Attempt #2)에 남고, 통과든 아니든 Teams 결과 카드가 온다.
+#   2차도 서버를 못 받으면 「시작하지 못함」 카드가 온다. 3차는 없다.
+# - 다시 돌리지 않았으면 start-check 가 미뤄 둔 카드를 notify 잡이 보낸다. 카드를 다시 만들지 않고 받은 그대로 보내므로
+#   GitHub API 가 안 되거나 rerun 잡이 시간 초과 · 취소로 끝나도 간다.
+name: "[iOS] 자동 재실행"
+run-name: "[Auto] iOS 정기 실행 다시 돌리기 — ${{ inputs.run_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "시작하지 못한 정기 실행 번호"
+        required: true
+        type: string
+      card:
+        description: "다시 돌리지 않았을 때 보낼 Teams 카드(JSON) — 비우면 보내지 않음"
+        type: string
+      wait_minutes:
+        description: "다시 돌리기 전에 기다릴 시간(분)"
+        default: "30"
+        type: string
+
+concurrency:
+  group: "ios-auto-retry-${{ inputs.run_id }}"
+
+jobs:
+  rerun:
+    runs-on: ubuntu-latest   # macOS 서버가 모자랄 때도 돌아야 한다
+    timeout-minutes: 45
+    permissions:
+      actions: write   # 실행 다시 돌리기
+      contents: read
+    outputs:
+      done: ${{ steps.rerun.outputs.done }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: 기다리기
+        env:
+          WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: sleep "${WAIT_MINUTES}m"
+
+      - name: 다시 돌리기
+        id: rerun
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -o pipefail
+          python3 .github/scripts/ios_auto_retry.py --repo "$GITHUB_REPOSITORY" --run-id="$RUN_ID" --api "$GITHUB_API_URL" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "done=true" >> "$GITHUB_OUTPUT"
+
+  # 다시 돌리지 않았으면(실패 · 시간 초과 · 취소 포함) 「시작하지 못함」 카드를 보낸다
+  notify:
+    needs: rerun
+    if: ${{ always() && needs.rerun.outputs.done != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 시작하지 못했다고 알리기 (Teams)
+        env:
+          CARD: ${{ inputs.card }}
+          TEAMS_RESULT_WEBHOOK_URL: ${{ secrets.TEAMS_RESULT_WEBHOOK_URL }}
+        run: |
+          if [ -z "$CARD" ]; then
+            echo "Teams 알림: 보낼 카드 없음"
+          elif [ -z "$TEAMS_RESULT_WEBHOOK_URL" ]; then
+            echo "Teams 알림: 시크릿 없음 — 보내지 않음"
+          else
+            printf '%s' "$CARD" > teams-start.json
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-max-time 60 --retry-all-errors \
+              -H 'Content-Type: application/json' --data-binary @teams-start.json "$TEAMS_RESULT_WEBHOOK_URL" 2>/dev/null || true)
+            echo "Teams 알림 응답: ${code}"
+          fi
